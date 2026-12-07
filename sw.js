@@ -2,7 +2,7 @@
 // - strona: ZAWSZE najpierw z sieci (świeże dane), a bez internetu – ostatnia zapisana wersja
 // - biblioteki i czcionki: z pamięci podręcznej, w tle odświeżane
 // - dane z Arkuszy Google / Apps Script: nigdy nie są przechwytywane (zawsze prosto z sieci)
-const VERSION = 'szostki-v1';
+const VERSION = 'szostki-v2';
 const CDN_HOSTS = ['cdn.tailwindcss.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('install', event => {
@@ -31,6 +31,20 @@ self.addEventListener('fetch', event => {
           return res;
         })
         .catch(() => caches.match('./', { ignoreSearch: true }))
+    );
+    return;
+  }
+
+  // pliki z danymi (logo, mistrzostwa, miejscowości): najpierw sieć, bez internetu – zapisana kopia
+  if (url.origin === self.location.origin && url.pathname.endsWith('.json')) {
+    const key = url.origin + url.pathname;   // bez ?v=..., żeby kopie się nie mnożyły
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res && res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(key, copy)); }
+          return res;
+        })
+        .catch(() => caches.match(key).then(hit => hit || Response.error()))
     );
     return;
   }
