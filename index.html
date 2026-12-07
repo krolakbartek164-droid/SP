@@ -1436,6 +1436,7 @@
       document.getElementById('tab-rankingi').classList.remove('hidden');
       Stats.markOwner();
       renderPowiatView();
+      mpApplyAdminDraft();
       try { repLoad(true); } catch (e) {}
     }
     function exitPro() {
@@ -1449,6 +1450,7 @@
       document.getElementById('tab-rankingi').classList.add('hidden');
       if (['stats', 'lokalizacje', 'grafiki', 'rankingi'].includes(STATE.activeTab)) switchTab('ranking');
       statsKeyMem = ''; forgetKey();
+      mpRevertToPublic();
       renderPowiatView();
     }
 
@@ -4454,6 +4456,84 @@
       if (listEl) listEl.classList.add('hidden');
     }
 
+    // ============================================================================
+    // MISTRZOSTWA POWIATU 2027 – dane publiczne z pliku data/powiat-2027.json (repozytorium)
+    // Goście widzą zawartość pliku. Admin pracuje na szkicu w swojej przeglądarce i eksportuje go do pliku.
+    // ============================================================================
+    const MP_URL = 'data/powiat-2027.json', MP_LS = 'szostki-powiat-2027';
+    let MP_PUBLIC = null;
+    function mpClean(v) { return String(v == null ? '' : v).replace(/[<>]/g, '').trim(); }
+    function mpNormalize(d) {
+      d = d || {};
+      const slots = parseInt(d.totalSlots, 10), seen = new Set(), teams = [];
+      (Array.isArray(d.qualifiedTeams) ? d.qualifiedTeams : []).forEach(x => {
+        const name = mpClean(x && x.name);
+        if (!name || seen.has(name.toLowerCase())) return;
+        seen.add(name.toLowerCase());
+        teams.push({ name: name, origin: mpClean(x.origin) || 'Kwalifikacja ligowa' });
+      });
+      return { date: mpClean(d.date) || '22.08.2027', location: mpClean(d.location) || 'Lesznowola', totalSlots: Math.max(4, Math.min(64, slots || 20)), qualifiedTeams: teams };
+    }
+    function mpSame(a, b) { return JSON.stringify(mpNormalize(a)) === JSON.stringify(mpNormalize(b)); }
+    function mpDefaults() { return { date: '22.08.2027', location: 'Lesznowola', totalSlots: 20, qualifiedTeams: DEFAULT_POWIAT_2027_TEAMS.map(t => ({ ...t })) }; }
+
+    async function loadPowiatPublic() {
+      let data = null;
+      try {
+        const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 4000);
+        const res = await fetch(MP_URL + '?v=' + Math.floor(Date.now() / 60000), { cache: 'no-cache', signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        data = await res.json();
+        try { localStorage.setItem(MP_LS, JSON.stringify(data)); } catch (e) {}
+      } catch (e) {
+        try { data = JSON.parse(localStorage.getItem(MP_LS) || 'null'); } catch (e2) { data = null; }
+      }
+      MP_PUBLIC = data ? mpNormalize(data) : null;   // null = brak pliku i kopii -> dane wbudowane w kod
+      STATE.powiat2027 = MP_PUBLIC ? JSON.parse(JSON.stringify(MP_PUBLIC)) : mpDefaults();
+      STATE.mpDraft = false;
+      try { renderPowiatView(); } catch (e) {}
+    }
+    // tylko admin: wraca jego szkic (zmiany jeszcze nieopublikowane w pliku)
+    async function mpApplyAdminDraft() {
+      try {
+        const draft = await loadFromDB('powiat2027');
+        if (!draft || !STATE.pro) return;
+        if (MP_PUBLIC && mpSame(draft, MP_PUBLIC)) { STATE.mpDraft = false; saveToDB('powiat2027', null); return; }   // już opublikowane
+        STATE.powiat2027 = mpNormalize(draft);
+        STATE.mpDraft = true;
+      } catch (e) {} finally { try { renderPowiatView(); } catch (e) {} }
+    }
+    function mpDraftSave() {
+      STATE.powiat2027 = mpNormalize(STATE.powiat2027);
+      STATE.mpDraft = !(MP_PUBLIC && mpSame(STATE.powiat2027, MP_PUBLIC));
+      saveToDB('powiat2027', STATE.powiat2027);
+    }
+    function mpRevertToPublic() {
+      STATE.powiat2027 = MP_PUBLIC ? JSON.parse(JSON.stringify(MP_PUBLIC)) : mpDefaults();
+      STATE.mpDraft = false;
+    }
+    function mpDiscardDraft() {
+      if (!confirm('Odrzucić zmiany zrobione w tej przeglądarce i wrócić do wersji publicznej?')) return;
+      saveToDB('powiat2027', null);
+      mpRevertToPublic();
+      renderPowiatView();
+    }
+    function mpExportJson(mode) {
+      const json = JSON.stringify(mpNormalize(STATE.powiat2027), null, 2) + '\n';
+      if (mode === 'copy') {
+        const done = () => toast('Skopiowano JSON – wklej go do pliku data/powiat-2027.json w GitHubie');
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(json).then(done, () => prompt('Skopiuj ręcznie:', json));
+        else prompt('Skopiuj ręcznie:', json);
+        return;
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+      a.download = 'powiat-2027.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+
     function addQualifiedTeam2027() {
       const nameInput = document.getElementById('mp2027-team-input');
       const originInput = document.getElementById('mp2027-origin-input');
@@ -4475,7 +4555,7 @@
         origin: origin || "Kwalifikacja ligowa"
       });
 
-      saveToDB("powiat2027", STATE.powiat2027);
+      mpDraftSave();
       renderPowiatView();
     }
 
@@ -4484,7 +4564,7 @@
       STATE.powiat2027.qualifiedTeams = (STATE.powiat2027.qualifiedTeams || []).filter(
         x => x.name.toLowerCase() !== String(teamName || "").toLowerCase()
       );
-      saveToDB("powiat2027", STATE.powiat2027);
+      mpDraftSave();
       renderPowiatView();
     }
 
@@ -4495,7 +4575,7 @@
       if (dateVal) STATE.powiat2027.date = dateVal;
       if (locVal) STATE.powiat2027.location = locVal;
       STATE.powiat2027.totalSlots = Math.max(4, Math.min(64, slotsVal));
-      saveToDB("powiat2027", STATE.powiat2027);
+      mpDraftSave();
       renderPowiatView();
     }
 
@@ -4849,6 +4929,16 @@
                     💾 Zapisz ustawienia
                   </button>
                 </div>
+              </div>
+
+              <div class="pt-3 border-t border-slate-800/80 space-y-2">
+                <p class="text-[11px] font-bold ${STATE.mpDraft ? 'text-amber-400' : 'text-emerald-400'}">${STATE.mpDraft ? '⚠️ Zmiany są tylko w tej przeglądarce – goście ich jeszcze nie widzą.' : '✅ Wersja zgodna z publiczną (data/powiat-2027.json).'}</p>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="mpExportJson('download')" class="bg-gold-500 hover:bg-gold-400 text-slate-950 font-extrabold text-xs px-4 py-2 rounded-xl transition">📥 Pobierz powiat-2027.json</button>
+                  <button type="button" onclick="mpExportJson('copy')" class="bg-slate-800 hover:bg-slate-700 text-gold-400 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition">📋 Kopiuj JSON</button>
+                  ${STATE.mpDraft ? `<button type="button" onclick="mpDiscardDraft()" class="bg-slate-800 hover:bg-slate-700 text-rose-400 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition">↩️ Odrzuć zmiany</button>` : ''}
+                </div>
+                <p class="text-[11px] text-slate-500">Żeby goście zobaczyli zmiany: wgraj plik do repozytorium jako data/powiat-2027.json (GitHub → plik → ✏️ → wklej → Commit). Po kilku minutach strona pobierze nową wersję, a ten komunikat zmieni się na zielony.</p>
               </div>
             </div>
           ` : ''}
@@ -5689,35 +5779,8 @@
       initAllViews();
       applyRoute(true);
 
-      const savedPowiat2027 = await loadFromDB("powiat2027");
-      if (savedPowiat2027) {
-        STATE.powiat2027 = savedPowiat2027;
-        if (!STATE.powiat2027.date || STATE.powiat2027.date === '29.08.2027') {
-          STATE.powiat2027.date = '22.08.2027';
-        }
-        if (!STATE.powiat2027.location) {
-          STATE.powiat2027.location = 'Lesznowola';
-        }
-        if (!STATE.powiat2027.totalSlots || STATE.powiat2027.totalSlots === 12) {
-          STATE.powiat2027.totalSlots = 20;
-        }
-        if (!Array.isArray(STATE.powiat2027.qualifiedTeams)) {
-          STATE.powiat2027.qualifiedTeams = [];
-        }
-        DEFAULT_POWIAT_2027_TEAMS.forEach(defTeam => {
-          const found = STATE.powiat2027.qualifiedTeams.find(
-            x => x.name.toLowerCase() === defTeam.name.toLowerCase()
-          );
-          if (!found) {
-            STATE.powiat2027.qualifiedTeams.push({ ...defTeam });
-          } else if (!found.origin || found.origin === 'Kwalifikacja ligowa') {
-            found.origin = defTeam.origin;
-          }
-        });
-        saveToDB("powiat2027", STATE.powiat2027);
-      } else {
-        saveToDB("powiat2027", STATE.powiat2027);
-      }
+      // Mistrzostwa Powiatu: dane dla wszystkich z pliku data/powiat-2027.json
+      await loadPowiatPublic();
 
       const savedLogo = await loadFromDB("portalLogoV2");
       if (savedLogo) {
