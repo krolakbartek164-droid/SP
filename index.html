@@ -4457,11 +4457,12 @@
     }
 
     // ============================================================================
-    // MISTRZOSTWA POWIATU 2027 – dane publiczne z pliku data/powiat-2027.json (repozytorium)
-    // Goście widzą zawartość pliku. Admin pracuje na szkicu w swojej przeglądarce i eksportuje go do pliku.
+    // MISTRZOSTWA POWIATU 2027 – dane zapisywane w Apps Script (Powiat.gs)
     // ============================================================================
-    const MP_URL = 'data/powiat-2027.json', MP_LS = 'szostki-powiat-2027';
+    const MP_URL = 'data/powiat-2027.json', MP_LS = 'szostki-powiat-2027', MP_DRAFT = 'powiat2027v2';
     let MP_PUBLIC = null;
+    let MP_SERVER = 'unknown';   // unknown = brak odpowiedzi, empty = nic jeszcze nie zapisano, ok
+    let MP_SAVING = false, MP_READY = null;
     function mpClean(v) { return String(v == null ? '' : v).replace(/[<>]/g, '').trim(); }
     function mpNormalize(d) {
       d = d || {};
@@ -4477,61 +4478,92 @@
     function mpSame(a, b) { return JSON.stringify(mpNormalize(a)) === JSON.stringify(mpNormalize(b)); }
     function mpDefaults() { return { date: '22.08.2027', location: 'Lesznowola', totalSlots: 20, qualifiedTeams: DEFAULT_POWIAT_2027_TEAMS.map(t => ({ ...t })) }; }
 
-    async function loadPowiatPublic() {
-      let data = null;
+    async function mpFetchJson(url) {
+      const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 12000);
       try {
-        const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 4000);
-        const res = await fetch(MP_URL + '?v=' + Math.floor(Date.now() / 60000), { cache: 'no-cache', signal: ctrl.signal });
-        clearTimeout(timer);
+        const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        data = await res.json();
-        try { localStorage.setItem(MP_LS, JSON.stringify(data)); } catch (e) {}
-      } catch (e) {
-        try { data = JSON.parse(localStorage.getItem(MP_LS) || 'null'); } catch (e2) { data = null; }
-      }
-      MP_PUBLIC = data ? mpNormalize(data) : null;   // null = brak pliku i kopii -> dane wbudowane w kod
-      STATE.powiat2027 = MP_PUBLIC ? JSON.parse(JSON.stringify(MP_PUBLIC)) : mpDefaults();
-      STATE.mpDraft = false;
+        return await res.json();
+      } finally { clearTimeout(timer); }
+    }
+    function mpShow(data) {
+      MP_PUBLIC = data ? mpNormalize(data) : null;
+      if (!STATE.mpDraft) STATE.powiat2027 = MP_PUBLIC ? JSON.parse(JSON.stringify(MP_PUBLIC)) : mpDefaults();
       try { renderPowiatView(); } catch (e) {}
     }
-    // tylko admin: wraca jego szkic (zmiany jeszcze nieopublikowane w pliku)
+    function loadPowiatPublic() {
+      MP_READY = (async () => {
+        let cached = null;
+        try { cached = JSON.parse(localStorage.getItem(MP_LS) || 'null'); } catch (e) {}
+        if (cached) mpShow(cached);
+        try {
+          const r = await mpFetchJson(STATS_URL + '?a=mp');
+          if (!r || !r.ok) throw new Error('bad response');
+          MP_SERVER = r.data ? 'ok' : 'empty';
+          // dopóki w skrypcie nic nie ma, pokazujemy stary plik z repozytorium
+          const data = r.data || await mpFetchJson(MP_URL).catch(() => cached);
+          if (data) { try { localStorage.setItem(MP_LS, JSON.stringify(data)); } catch (e) {} }
+          mpShow(data);
+        } catch (e) {
+          mpShow(cached || await mpFetchJson(MP_URL).catch(() => null));
+        }
+      })();
+      return MP_READY;
+    }
+    // tylko admin: świeże dane z serwera + ewentualne niezapisane zmiany
     async function mpApplyAdminDraft() {
       try {
-        const draft = await loadFromDB('powiat2027');
+        await loadPowiatPublic();
+        let draft = await loadFromDB(MP_DRAFT);
+        if (!draft && MP_SERVER === 'empty') draft = await loadFromDB('powiat2027');   // szkic ze starej wersji
         if (!draft || !STATE.pro) return;
-        if (MP_PUBLIC && mpSame(draft, MP_PUBLIC)) { STATE.mpDraft = false; saveToDB('powiat2027', null); return; }   // już opublikowane
+        if (MP_PUBLIC && mpSame(draft, MP_PUBLIC) && MP_SERVER === 'ok') { saveToDB(MP_DRAFT, null); return; }
         STATE.powiat2027 = mpNormalize(draft);
         STATE.mpDraft = true;
       } catch (e) {} finally { try { renderPowiatView(); } catch (e) {} }
     }
     function mpDraftSave() {
+      if (MP_SERVER === 'unknown') {
+        toast('Brak danych z serwera – zmiana nie została zapisana. Spróbuj za chwilę.');
+        mpRevertToPublic();
+        loadPowiatPublic();
+        return;
+      }
       STATE.powiat2027 = mpNormalize(STATE.powiat2027);
-      STATE.mpDraft = !(MP_PUBLIC && mpSame(STATE.powiat2027, MP_PUBLIC));
-      saveToDB('powiat2027', STATE.powiat2027);
+      STATE.mpDraft = true;
+      saveToDB(MP_DRAFT, STATE.powiat2027);
+      mpPublish();
+    }
+    async function mpPublish() {
+      if (MP_SAVING || MP_SERVER === 'unknown') return;
+      MP_SAVING = true;
+      const sent = mpNormalize(STATE.powiat2027);
+      let ok = false;
+      try {
+        const res = await fetch(STATS_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action: 'mpSet', key: statsKey(), data: sent }) });
+        const d = await res.json();
+        ok = !!(d && d.ok);
+        if (!ok) toast(d && d.error === 'unauthorized' ? 'Nieprawidłowe hasło – zaloguj się ponownie' : 'Nie udało się zapisać mistrzostw');
+      } catch (e) { toast('Brak połączenia – zmiany nie są jeszcze zapisane'); }
+      MP_SAVING = false;
+      if (!ok) { renderPowiatView(); return; }
+      MP_PUBLIC = sent; MP_SERVER = 'ok';
+      try { localStorage.setItem(MP_LS, JSON.stringify(sent)); } catch (e) {}
+      if (!mpSame(STATE.powiat2027, sent)) return mpPublish();   // doszły zmiany w trakcie zapisu
+      STATE.mpDraft = false;
+      saveToDB(MP_DRAFT, null);
+      toast('Zapisano – widoczne dla wszystkich');
+      renderPowiatView();
     }
     function mpRevertToPublic() {
       STATE.powiat2027 = MP_PUBLIC ? JSON.parse(JSON.stringify(MP_PUBLIC)) : mpDefaults();
       STATE.mpDraft = false;
-    }
-    function mpDiscardDraft() {
-      if (!confirm('Odrzucić zmiany zrobione w tej przeglądarce i wrócić do wersji publicznej?')) return;
-      saveToDB('powiat2027', null);
-      mpRevertToPublic();
       renderPowiatView();
     }
-    function mpExportJson(mode) {
-      const json = JSON.stringify(mpNormalize(STATE.powiat2027), null, 2) + '\n';
-      if (mode === 'copy') {
-        const done = () => toast('Skopiowano JSON – wklej go do pliku data/powiat-2027.json w GitHubie');
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(json).then(done, () => prompt('Skopiuj ręcznie:', json));
-        else prompt('Skopiuj ręcznie:', json);
-        return;
-      }
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
-      a.download = 'powiat-2027.json';
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    function mpDiscardDraft() {
+      if (!confirm('Odrzucić niezapisane zmiany?')) return;
+      saveToDB(MP_DRAFT, null);
+      mpRevertToPublic();
     }
 
     function addQualifiedTeam2027() {
@@ -4932,13 +4964,11 @@
               </div>
 
               <div class="pt-3 border-t border-slate-800/80 space-y-2">
-                <p class="text-[11px] font-bold ${STATE.mpDraft ? 'text-amber-400' : 'text-emerald-400'}">${STATE.mpDraft ? '⚠️ Zmiany są tylko w tej przeglądarce – goście ich jeszcze nie widzą.' : '✅ Wersja zgodna z publiczną (data/powiat-2027.json).'}</p>
-                <div class="flex flex-wrap gap-2">
-                  <button type="button" onclick="mpExportJson('download')" class="bg-gold-500 hover:bg-gold-400 text-slate-950 font-extrabold text-xs px-4 py-2 rounded-xl transition">📥 Pobierz powiat-2027.json</button>
-                  <button type="button" onclick="mpExportJson('copy')" class="bg-slate-800 hover:bg-slate-700 text-gold-400 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition">📋 Kopiuj JSON</button>
-                  ${STATE.mpDraft ? `<button type="button" onclick="mpDiscardDraft()" class="bg-slate-800 hover:bg-slate-700 text-rose-400 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition">↩️ Odrzuć zmiany</button>` : ''}
-                </div>
-                <p class="text-[11px] text-slate-500">Żeby goście zobaczyli zmiany: wgraj plik do repozytorium jako data/powiat-2027.json (GitHub → plik → ✏️ → wklej → Commit). Po kilku minutach strona pobierze nową wersję, a ten komunikat zmieni się na zielony.</p>
+                <p class="text-[11px] font-bold ${STATE.mpDraft ? 'text-amber-400' : 'text-emerald-400'}">${STATE.mpDraft ? '⚠️ Są niezapisane zmiany.' : '✅ Zmiany zapisują się automatycznie.'}</p>
+                ${STATE.mpDraft ? `<div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="mpPublish()" class="bg-gold-500 hover:bg-gold-400 text-slate-950 font-extrabold text-xs px-4 py-2 rounded-xl transition">💾 Zapisz teraz</button>
+                  <button type="button" onclick="mpDiscardDraft()" class="bg-slate-800 hover:bg-slate-700 text-rose-400 border border-slate-700 font-bold text-xs px-4 py-2 rounded-xl transition">↩️ Odrzuć zmiany</button>
+                </div>` : ''}
               </div>
             </div>
           ` : ''}
@@ -5779,8 +5809,8 @@
       initAllViews();
       applyRoute(true);
 
-      // Mistrzostwa Powiatu: dane dla wszystkich z pliku data/powiat-2027.json
-      await loadPowiatPublic();
+      // Mistrzostwa Powiatu: dane dla wszystkich z Apps Script
+      loadPowiatPublic();   // bez await, żeby nie wstrzymywać reszty strony
 
       const savedLogo = await loadFromDB("portalLogoV2");
       if (savedLogo) {
